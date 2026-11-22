@@ -271,6 +271,8 @@ func (b *subscriptionBridge) keepForReset(run *subscriptionRun, req *Request, ow
 	sid, sessions, tools := run.sessionID, slices.Clone(run.sessions), maps.Clone(run.tools)
 	skip := run.closed || run.rewound && !run.replied || run.clientMarks || run.rewinding != nil
 	fromLen, backLine, backMsg := run.fromLen, run.backLine, run.backMsg
+	fromKey, fromSince := run.fromKey, run.fromSince
+	backKey, backSince := run.backKey, run.backSince
 	tui, appended, prefix := run.tui, run.appended, run.cachePrefix
 	run.mu.Unlock()
 	if skip || sid == "" || len(sessions) == 0 {
@@ -288,8 +290,14 @@ func (b *subscriptionBridge) keepForReset(run *subscriptionRun, req *Request, ow
 			}
 			return int(fromLen)
 		})
+		if fromKey != "" && len(fromSince) > 0 {
+			key, since = fromKey, fromSince
+		}
 	case backLine != "" || backMsg != "":
 		cut, err = cutReply(sessions, sid, backLine, backMsg)
+		if backKey != "" && len(backSince) > 0 {
+			key, since = backKey, backSince
+		}
 	default:
 		return
 	}

@@ -273,6 +273,7 @@ type subscriptionRun struct {
 	// told to; controls are its control requests waiting on an answer.
 	turnUUID  string
 	backKey   string
+	backSince []Message
 	rewinding chan struct{}
 	controls  map[string]chan controlReply
 	// behindKey and behindTurn are backKey and turnUUID of the turn it
@@ -316,7 +317,9 @@ type subscriptionRun struct {
 	// until it answers a turn whole: the conversation as it stood before
 	// its first turn, which a turn refused for the account's limit is
 	// cut back to (keepForReset, #6292)
-	fromLen int64
+	fromLen   int64
+	fromKey   string
+	fromSince []Message
 
 	// effort is the level its Claude Code thinks at, as it started (its
 	// --effort) or was told since (setEffort, setTUIEffort); "" is Claude
@@ -1495,6 +1498,9 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 		from.taken()
 		run.mu.Lock()
 		run.sessionID, run.fromLen = from.session, fromLen
+		if from.key != "" && len(from.since) > 0 {
+			run.fromKey, run.fromSince = from.key, from.since
+		}
 		run.mu.Unlock()
 	}
 	line, _ := json.Marshal(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": prompt}})
@@ -2074,6 +2080,13 @@ func (b *subscriptionBridge) resume(req *Request, owner string) (*subscriptionRu
 		}
 	}
 	if run == nil {
+		if k, messages := b.waitingPrefix(req, owner); k != "" {
+			if r := b.idle[k]; r != nil {
+				key, since, run = k, messages, r
+			}
+		}
+	}
+	if run == nil {
 		// the client sent the conversation back rewritten (#912): the
 		// run is its own when nothing else could be, and its agent was
 		// told every tool the client offers now
@@ -2155,8 +2168,8 @@ func (b *subscriptionBridge) resume(req *Request, owner string) (*subscriptionRu
 	ch := make(chan Event, 64)
 	run.segment = ch
 	run.active = time.Now()
-	run.turnUUID, run.backKey, run.backLine, run.backMsg = turn, key, run.lastLine, run.lastMsg
-	run.fromLen = 0 // it answered a turn since it started: its lines say where the conversation stood
+	run.turnUUID, run.backKey, run.backLine, run.backMsg, run.backSince = turn, key, run.lastLine, run.lastMsg, since
+	run.fromLen, run.fromKey, run.fromSince = 0, "", nil // it answered a turn since it started: its lines say where the conversation stood
 	run.allowed = allowedTools(req)
 	run.mu.Unlock()
 	run.endIn(runTimeout)
@@ -2205,18 +2218,51 @@ func nextTurn(req *Request, owner string) (string, []Message) {
 		return "", nil
 	}
 	since := msgs[j+1:]
+	if !selfContainedCalls(since) {
+		return "", nil
+	}
+	return turnKey(owner, req, msgs[:j+1]), since
+}
+
+// selfContainedCalls says no result in msgs answers a call before msgs.
+func selfContainedCalls(msgs []Message) bool {
 	calls := map[string]bool{}
-	for _, m := range since {
+	for _, m := range msgs {
 		for _, p := range m.Parts {
 			switch {
 			case p.Kind == ToolCall:
 				calls[p.ID] = true
 			case p.Kind == ToolResult && !calls[p.CallID]:
-				return "", nil
+				return false
 			}
 		}
 	}
-	return turnKey(owner, req, msgs[:j+1]), since
+	return true
+}
+
+// waitingPrefix finds a run before Claude Code's local resume replies
+// (b.mu held). Messages carries their role/content, not the transcript's
+// <synthetic> model, so only the known resume notice is skipped as a
+// boundary. Its words remain in the increment sent to the run.
+func (b *subscriptionBridge) waitingPrefix(req *Request, owner string) (string, []Message) {
+	msgs := req.Messages
+	j := len(msgs) - 1
+	for j >= 0 && (msgs[j].Role != "assistant" || callsTool(msgs[j]) || localResumeReply(msgs[j])) {
+		j--
+	}
+	if j < 0 || j == len(msgs)-1 {
+		return "", nil
+	}
+	key := turnKey(owner, req, msgs[:j+1])
+	since := msgs[j+1:]
+	if (b.idle[key] != nil || b.shelf[key] != nil) && selfContainedCalls(since) {
+		return key, since
+	}
+	return "", nil
+}
+
+func localResumeReply(m Message) bool {
+	return m.Role == "assistant" && len(m.Parts) == 1 && m.Parts[0].Kind == Text && m.Parts[0].Text == "No response requested."
 }
 
 // looseTurn is a conversation a run waits at, as a client may send it
@@ -2573,7 +2619,8 @@ func (r *subscriptionRun) ended(req *Request, said, stop string, ok bool) {
 	r.mu.Lock()
 	turn, back, backLine, backMsg := r.turnUUID, r.backKey, r.backLine, r.backMsg
 	if !ok || stop != "tool" {
-		r.turnUUID, r.backKey, r.backLine, r.backMsg = "", "", "", ""
+		r.turnUUID, r.backKey, r.backLine, r.backMsg, r.backSince = "", "", "", "", nil
+		r.fromKey, r.fromSince = "", nil
 	}
 	if ok && stop == "stop" {
 		r.replied = true
@@ -2853,6 +2900,13 @@ func (b *subscriptionBridge) unshelve(req *Request, owner string) *savedSession 
 		b.loadShelf() // what a gateway that ended left (#6292)
 		b.mu.Lock()
 		s = b.shelf[key]
+	}
+	if s == nil {
+		if k, messages := b.waitingPrefix(req, owner); k != "" {
+			if saved := b.shelf[k]; saved != nil {
+				key, since, s = k, messages, saved
+			}
+		}
 	}
 	if s == nil {
 		// rewritten (resume); its Claude Code is told the tools the
@@ -3167,6 +3221,7 @@ func (b *subscriptionBridge) retryBranch(req *Request, owner string) *savedSessi
 		busy := (gone || !run.closed) && run.rewinding == nil && !run.rewound && run.lean == req.leanPrompt &&
 			!run.clientMarks && (run.tui || !wantTUI(req)) && run.told == want
 		sid, sessions, backLine, backMsg, appended, tui, prefix := run.sessionID, slices.Clone(run.sessions), run.backLine, run.backMsg, run.appended, run.tui, run.cachePrefix
+		backKey, backSince := run.backKey, run.backSince
 		started := run.started
 		run.mu.Unlock()
 		if !busy || sid == "" || backLine == "" && backMsg == "" || len(sessions) == 0 {
@@ -3183,7 +3238,11 @@ func (b *subscriptionBridge) retryBranch(req *Request, owner string) *savedSessi
 		if found != nil {
 			found.discard() // a newer run's copy is taken: the older one's goes
 		}
-		found, at = &savedSession{session: cut, sessions: sessions, owner: owner, at: time.Now(), since: since, tui: tui, appended: appended, cachePrefix: prefix}, started
+		branchSince := since
+		if len(backSince) > 0 {
+			branchSince = backSince
+		}
+		found, at = &savedSession{session: cut, sessions: sessions, owner: owner, key: backKey, at: time.Now(), since: branchSince, tui: tui, appended: appended, cachePrefix: prefix}, started
 		foundEnded = nil
 		if gone {
 			foundEnded = run
@@ -3626,7 +3685,7 @@ func (r *subscriptionRun) letGo() {
 	done := make(chan struct{})
 	if can {
 		r.rewinding = done
-		r.turnUUID, r.backKey = "", "" // once a turn
+		r.turnUUID, r.backKey, r.backSince = "", "", nil // once a turn
 		r.rewound, r.replied = true, false
 	}
 	r.mu.Unlock()
