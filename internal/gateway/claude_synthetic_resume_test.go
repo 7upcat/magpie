@@ -215,3 +215,125 @@ func TestClaudeResumePrefixRequiresTheSameConversation(t *testing.T) {
 		})
 	}
 }
+
+// A turn after Claude Code's local "No response requested." that goes on in
+// the run waiting before it (waitingPrefix), refused for the account's limit
+// (429), then asked again after the reset (including a second 429 on the
+// unshelved run). The run asked again must still be told the cancelled ask.
+func TestClaudeSyntheticResumeRefusedForLimitKeepsCancelledAsk(t *testing.T) {
+	for _, mode := range []string{"print", "interactive"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newQuotaHarness(t, mode, time.Now().Add(3*time.Hour).Unix())
+			logs := keepLog(t)
+			first := `the conversation so far ALPHA`
+			code, answer := h.try(`[` + rmsg("user", first) + `]`)
+			if code != 200 || !strings.Contains(answer, "turn 1") {
+				t.Fatalf("first: %d %s", code, answer)
+			}
+			said := strings.TrimSpace(answer[strings.Index(answer, "pid "):])
+			said = said[:strings.Index(said, `"`)]
+			conv := `[` + rmsg("user", first) + `,` + rmsg("assistant", said) + `,` + rmsg("user", "cancelled ask GAMMA") + `,` + rmsg("assistant", resumeLocalReply) + `,` + rmsg("user", "and run the tests BETA") + `]`
+			os.WriteFile(h.limited, nil, 0o600)
+			before429 := h.toldBy()
+			if code, msg := h.try(conv); code != 429 {
+				t.Fatalf("while limited (first): %d %s\n%s", code, msg, logs.String())
+			}
+			newRuns := 0
+			for pid := range h.toldBy() {
+				if _, ok := before429[pid]; !ok {
+					newRuns++
+				}
+			}
+			if newRuns != 0 || h.shelved() == nil {
+				t.Fatalf("expected resumed run shelved after first 429: newRuns=%d shelved=%v", newRuns, h.shelved() != nil)
+			}
+			// A second 429 on the unshelved run must also keep the prefix key and cancelled ask.
+			if code, msg := h.try(conv); code != 429 {
+				t.Fatalf("while limited (second): %d %s\n%s", code, msg, logs.String())
+			}
+			if h.shelved() == nil {
+				t.Fatalf("expected session re-shelved after second 429:\n%s", logs.String())
+			}
+			os.Remove(h.limited)
+			before := h.toldBy()
+			code, answer = h.try(conv)
+			if code != 200 {
+				t.Fatalf("after reset: %d %s\n%s", code, answer, logs.String())
+			}
+			var run string
+			for pid, l := range h.toldBy() {
+				if old, ok := before[pid]; !ok || l != old {
+					run = l
+				}
+			}
+			i := strings.LastIndex(run, "\ntold ")
+			told := run
+			if i >= 0 {
+				told = run[i:]
+			}
+			if !strings.Contains(told, "BETA") {
+				t.Fatalf("new ask not told: %s", run)
+			}
+			seen := run
+			args := strings.Fields(strings.SplitN(run, "\n", 2)[0])
+			for j := 0; j+1 < len(args); j++ {
+				if args[j] == "--resume" {
+					seen += h.sessionFile(args[j+1])
+				}
+			}
+			if !strings.Contains(seen, "GAMMA") {
+				t.Errorf("CONTEXT LOST: the run asked again after the reset was never told the cancelled ask GAMMA:\n%s\nmagpie log:\n%s", run, logs.String())
+			}
+		})
+	}
+}
+
+// A turn after Claude Code's local "No response requested." goes on in the
+// run waiting before it (waitingPrefix); the client's connection drops
+// mid-reply and it sends the same request again (#5405). The retry's run
+// must still be told the cancelled ask GAMMA.
+func TestClaudeSyntheticResumeBusyRetryKeepsCancelledAsk(t *testing.T) {
+	for _, mode := range []string{"print", "interactive"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newBusyRetryHarness(t, mode)
+			logs := keepLog(t)
+			first := h.ask(`[` + rmsg("user", "the conversation so far ALPHA") + `]`)
+			if !strings.Contains(first, "turn 1") {
+				t.Fatalf("first: %q", first)
+			}
+			conv := `[` + rmsg("user", "the conversation so far ALPHA") + `,` + rmsg("assistant", first) + `,` + rmsg("user", "cancelled ask GAMMA") + `,` + rmsg("assistant", resumeLocalReply) + `,` + rmsg("user", "and run the tests BETA") + `]`
+			firstTold := h.heard()
+			done := h.send(conv)
+			t.Cleanup(func() { h.s.subscription.abortAll(); <-done })
+			deadline := time.Now().Add(5 * time.Second)
+			for !strings.Contains(h.read(), "BETA") || h.heard() == firstTold {
+				if time.Now().After(deadline) {
+					t.Fatalf("the first attempt never held in a resumed run: %s", logs.String())
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			before := h.toldBy()
+			_ = h.ask(conv)
+			foundRetry := false
+			for name, told := range h.toldBy() {
+				if _, ok := before[name]; ok {
+					continue
+				}
+				foundRetry = true
+				seen := told
+				args := strings.Fields(strings.SplitN(told, "\n", 2)[0])
+				for j := 0; j+1 < len(args); j++ {
+					if args[j] == "--resume" {
+						seen += (&quotaHarness{config: os.Getenv("CLAUDE_CONFIG_DIR")}).sessionFile(args[j+1])
+					}
+				}
+				if !strings.Contains(seen, "GAMMA") {
+					t.Errorf("CONTEXT LOST: the retry's run %s was never told the cancelled ask GAMMA\nmagpie log:\n%s", name, logs.String())
+				}
+			}
+			if !foundRetry {
+				t.Fatalf("expected retry branch run to start:\n%s", logs.String())
+			}
+		})
+	}
+}
