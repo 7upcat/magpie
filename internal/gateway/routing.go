@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"regexp"
 	"sort"
@@ -193,6 +194,18 @@ const (
 	// afternoon without anyone acting; the Routing page lifts it at once
 	// (Unrest) for a user whose appeal went through
 	restrictedRest = 2 * time.Hour
+	// vercelAIGatewayHost is Vercel AI Gateway's host.
+	vercelAIGatewayHost = "ai-gateway.vercel.sh"
+	// vercelTokenPassRest is how long a Vercel AI Gateway line rests after
+	// a 403 error.type "no_providers_available" (e.g. a Token Pass-scoped
+	// key whose monthly allowance is exhausted). Fixed at 6h instead of
+	// longestMonthly (35d cap for explicit reset timestamps), since the
+	// body carries no reset time and non-featured models or team policies
+	// can return the same type.
+	vercelTokenPassRest = 6 * time.Hour
+	// vercelLongestWait caps Retry-After on Vercel AI Gateway 429s to cover
+	// the Token Pass 5-hour pacing window while other hosts stay at 1h.
+	vercelLongestWait = 5 * time.Hour
 	// slowRests is how many slow starts in a row (restSlow) rest a model
 	// on an account or key, and slowForget how long after the last one
 	// the next starts a new run
@@ -487,6 +500,9 @@ func failureOf(c candidate, status int, body []byte) string {
 	}
 	if restrictedRefused(c.p, status, body) {
 		return failRestricted
+	}
+	if vercelNoProviders(c.p, status, body) {
+		return failQuota
 	}
 	if dashScopeRate(c.p, status, body) {
 		return failRate
@@ -1028,6 +1044,10 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 	now := time.Now()
 	d := fallbackCooldown
 	why := failureOf(c, status, body)
+	vercelNoProv := vercelNoProvidersMarked(c.p, status, header, body)
+	if vercelNoProv {
+		why = failQuota
+	}
 	if header.Get(zdrHeader) != "" || zdrRefused(status, body) {
 		// Command Code's Zero Data Retention setting refused the request:
 		// the model and the account are as good as they were, and answer
@@ -1104,6 +1124,9 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 		// "in 59 minutes", the resets_at turned Retry-After and cut to an
 		// hour, then was tried, refused and benched again)
 		d, r.By = quotaRest, "quota"
+		if vercelNoProv {
+			d, r.By = vercelTokenPassRest, "quota"
+		}
 		// as long as the user set for this provider (#1772: Ollama
 		// Cloud's weekly limit says nothing of when it renews), or until
 		// the time of day they said its allowance comes back (#2008: a
@@ -1112,6 +1135,7 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 		if own > 0 {
 			d = own
 		}
+		limit := waitLimit(c.p)
 		if w := resetsAt(body, now); w > 0 {
 			d, r.By = w, "resets"
 		} else if w := clineBackIn(c, body); w > 0 {
@@ -1120,16 +1144,18 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 			d, r.By = w, "resets"
 		} else if t := c.full(now); !t.IsZero() {
 			d, r.By = t.Sub(now), "window"
-		} else if w := retryAfter(header, now); w > 0 && (w < longestWait || own <= w) {
-			// a "try again in" cut to the longest wait asked for longer
-			// still: the user's own longer rest stands then (#2008: a
-			// daily quota's Retry-After of an hour or more had the seat
-			// asked again every hour, whatever rest the user set)
-			d, r.By = w, "retry-after"
+		} else if !vercelNoProv {
+			if w := retryAfterMax(header, now, limit); w > 0 && (w < limit || own <= w) {
+				// a "try again in" cut to the longest wait asked for longer
+				// still: the user's own longer rest stands then (#2008: a
+				// daily quota's Retry-After of an hour or more had the seat
+				// asked again every hour, whatever rest the user set)
+				d, r.By = w, "retry-after"
+			}
 		}
 		// a month's allowance whose refusal named its reset is out till
 		// then, past the week's cap (#3276); nothing else is held longer
-		guessed = r.By == "quota" && own <= 0
+		guessed = !vercelNoProv && r.By == "quota" && own <= 0
 		longest := longestQuota
 		if r.By == "resets" && monthlyWords.Match(wordsOf(body)) {
 			longest = longestMonthly
@@ -1404,7 +1430,7 @@ func (s *Server) rateRest(c candidate, header http.Header, body []byte, sharedPo
 	// (resetsAt, or as keepRetry noted it) is a statement of when it is,
 	// believed as far as out of quota believes it: the same words rested
 	// 8 days read as out of quota and an hour read as a rate limit (#1669)
-	said, saidBy := retryAfter(header, now), "retry-after"
+	said, saidBy := retryAfterMax(header, now, waitLimit(c.p)), "retry-after"
 	if w := resetsNoted(header, now); w > said {
 		said, saidBy = min(w, longestQuota), "resets"
 	}
@@ -1512,6 +1538,12 @@ func keepRetry(dst, src http.Header, body []byte) {
 		// was its Zero Data Retention setting goes on beside it
 		dst.Set(zdrHeader, "1")
 	}
+	if isNoProvidersAvailable(body) {
+		// the error the agent gets may lose error.type: mark it for
+		// restAfter and the routing loop to preserve Vercel Token Pass
+		// cooldown and prevent forbiddenAlike/unforbid from clearing it.
+		dst.Set(vercelNoProvidersHeader, "1")
+	}
 }
 
 // keepRetryOut is keepRetry onto a reply that goes to the client as it
@@ -1520,7 +1552,12 @@ func keepRetryOut(dst, src http.Header, body []byte) {
 	keepRetry(dst, src, body)
 	dst.Del(answeredThereHeader)
 	dst.Del(keyLimitThereHeader)
+	dst.Del(vercelNoProvidersHeader)
 }
+
+// vercelNoProvidersHeader carries, from keepRetry to the routing loop and
+// restAfter, that the upstream JSON body had error.type "no_providers_available".
+const vercelNoProvidersHeader = "X-Magpie-Vercel-No-Providers"
 
 // keyLimitThereHeader carries, from keepRetry to restAfter, that another
 // magpie refused with its gateway key's own limit (remoteKeyLimitHeader).
@@ -1549,9 +1586,56 @@ func resetsNoted(h http.Header, now time.Time) time.Duration {
 	return time.Unix(n, 0).Sub(now)
 }
 
+// isVercelAIGateway reports whether p routes to Vercel AI Gateway.
+func isVercelAIGateway(p provider.Provider) bool {
+	h := p.Host()
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	}
+	return strings.EqualFold(h, vercelAIGatewayHost)
+}
+
+// isNoProvidersAvailable reports a JSON error body with error.type
+// "no_providers_available".
+func isNoProvidersAvailable(body []byte) bool {
+	var reply struct {
+		Error struct {
+			Type string `json:"type"`
+		} `json:"error"`
+	}
+	return json.Unmarshal(body, &reply) == nil && reply.Error.Type == "no_providers_available"
+}
+
+// vercelNoProviders reports a Vercel AI Gateway 403 whose error.type is
+// "no_providers_available" (e.g. a Token Pass-scoped key whose monthly
+// allowance is exhausted).
+func vercelNoProviders(p provider.Provider, status int, body []byte) bool {
+	return status == http.StatusForbidden && isVercelAIGateway(p) && isNoProvidersAvailable(body)
+}
+
+// vercelNoProvidersMarked is vercelNoProviders including the internal header
+// noted by keepRetry before holdWriter translates the error body.
+func vercelNoProvidersMarked(p provider.Provider, status int, header http.Header, body []byte) bool {
+	return status == http.StatusForbidden && isVercelAIGateway(p) &&
+		(header.Get(vercelNoProvidersHeader) != "" || isNoProvidersAvailable(body))
+}
+
+// waitLimit is the maximum Retry-After duration trusted for p.
+func waitLimit(p provider.Provider) time.Duration {
+	if isVercelAIGateway(p) {
+		return vercelLongestWait
+	}
+	return longestWait
+}
+
 // retryAfter is when a vendor says to try again: Retry-After, in seconds
 // or as a date, or the reset headers of OpenAI's and Anthropic's kind.
 func retryAfter(h http.Header, now time.Time) time.Duration {
+	return retryAfterMax(h, now, longestWait)
+}
+
+// retryAfterMax is retryAfter capped at limit.
+func retryAfterMax(h http.Header, now time.Time, limit time.Duration) time.Duration {
 	var d time.Duration
 	if v := h.Get("Retry-After"); v != "" {
 		if n, err := strconv.ParseFloat(v, 64); err == nil {
@@ -1577,7 +1661,7 @@ func retryAfter(h http.Header, now time.Time) time.Duration {
 	if d <= 0 {
 		return 0
 	}
-	return min(d, longestWait)
+	return min(d, limit)
 }
 
 var allowances = provider.Allowances

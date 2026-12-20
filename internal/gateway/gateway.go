@@ -3431,7 +3431,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			matesLast(cands[i+1:], c)
 			continue
 		}
-		plain403 := hw.failed() && !hw.refused && plainForbidden(c, hw.code(), hw.errBody())
+		plain403 := hw.failed() && !hw.refused && !vercelNoProvidersMarked(c.p, hw.code(), hw.header, hw.errBody()) && plainForbidden(c, hw.code(), hw.errBody())
 		if alike, others := forbiddenAlike(forbade, c); plain403 && len(alike) > 0 {
 			// a mate refused this request with a plain 403 too: the
 			// request is what is refused, not each account (plugins#243).
